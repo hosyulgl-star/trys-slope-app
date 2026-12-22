@@ -1,0 +1,608 @@
+import io
+import json
+import os
+import re
+import warnings
+import pandas as pd
+import streamlit as st
+import matplotlib.pyplot as plt
+import matplotlib.patches as patches
+import matplotlib.font_manager as fm
+
+warnings.filterwarnings("ignore", category=UserWarning)
+
+APP_VERSION = "v3"
+
+
+# ==========================================
+# 1. 日本語フォント自動設定
+# ==========================================
+def setup_japanese_font():
+    candidates = [
+        "Meiryo", "Yu Gothic", "MS Gothic",            # Windows
+        "Hiragino Sans", "Hiragino Kaku Gothic ProN",   # Mac
+        "Noto Sans CJK JP", "IPAexGothic", "IPAGothic"  # Linux / Streamlit Cloud
+    ]
+    available = {f.name for f in fm.fontManager.ttflist}
+    for font in candidates:
+        if font in available:
+            plt.rcParams["font.family"] = font
+            return font
+    return None
+
+
+setup_japanese_font()
+
+# 単体重量マスター (kg)
+UNIT_WEIGHTS = {
+    "OH-100型": 30.0,
+    "OH-150型": 23.0,
+    "OH-200型": 26.5,
+    "OH-250型": 29.0,
+    "OH-300型": 34.5,
+    "OH-350型": 78.0,
+    "OH-400型": 88.0,
+    "OH-450型": 98.0,
+    "OH-500型": 108.0,
+}
+
+# ジョイント金具 単体重量 (kg/本)
+JOINT_UNIT_WEIGHT = 0.4
+
+
+# 各型番の進行方向長さ (mm)
+# OH-100型: 700mm、OH-150型〜OH-500型: 380mm
+def get_stage_length_mm(model_name: str) -> float:
+    m = re.search(r"(\d+)", str(model_name))
+    if m and int(m.group(1)) == 100:
+        return 700.0
+    return 380.0
+
+
+def get_stage_height_mm(model_name: str) -> float:
+    m = re.search(r"(\d+)", str(model_name))
+    return float(int(m.group(1))) if m else 100.0
+
+
+# ==========================================
+# 2. マスターデータ読み込み・算出ロジック
+# ==========================================
+def find_master_json(base_dir: str) -> str | None:
+    """スクリプトと同じフォルダ、親フォルダ、slope_app配下から master_data.json を検索する。"""
+    parent_dir = os.path.dirname(base_dir)
+    candidates = [
+        os.path.join(base_dir, "master_data.json"),
+        os.path.join(parent_dir, "master_data.json"),
+        os.path.join(parent_dir, "slope_app", "master_data.json"),
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return None
+
+
+@st.cache_data
+def load_master_data(json_path: str) -> pd.DataFrame:
+    with open(json_path, "r", encoding="utf-8") as f:
+        records = json.load(f)
+
+    normalized = []
+    for rec in records:
+        normalized.append({
+            "cols": int(rec["cols"]),
+            "width": int(rec["width"]),
+            "height": int(rec["height"]),
+            "end_model": str(rec["end_model"]),
+            "joints": int(rec["joints"]),
+            "weight": float(rec["weight"]),
+            "items": [(str(m), int(q)) for m, q in rec["items"]],
+        })
+    return pd.DataFrame(normalized)
+
+
+def _get_base_row_for_width(df: pd.DataFrame, width_mm: int, height_mm: int):
+    same_h = df[df["height"] == height_mm]
+    if same_h.empty:
+        available_h = sorted(df["height"].unique())
+        closest_h = min(available_h, key=lambda x: abs(x - height_mm))
+        same_h = df[df["height"] == closest_h]
+
+    unit_w_candidates = (df["width"] / df["cols"].replace(0, 1)).round().astype(int)
+    base_unit_w = int(unit_w_candidates.mode().iloc[0]) if not unit_w_candidates.empty else 450
+    base_unit_w = max(base_unit_w, 1)
+
+    target_cols = max(1, round(width_mm / base_unit_w))
+    best_idx = (same_h["cols"] - target_cols).abs().argsort().iloc[0]
+    ref_row = same_h.iloc[best_idx]
+    ref_cols = max(1, int(ref_row["cols"]))
+    scale = target_cols / ref_cols
+    return ref_row, scale
+
+
+def calculate_slope(df: pd.DataFrame, width_mm: int, height_mm: int, locations: int) -> dict:
+    exact = df[(df["width"] == width_mm) & (df["height"] == height_mm)]
+    if not exact.empty:
+        row = exact.iloc[0]
+        cols = int(row["cols"])
+        scaled_items = list(row["items"])
+        joints_per_loc = int(row["joints"])
+        body_weight_per_loc = float(row["weight"])
+        end_model = str(row["end_model"])
+    else:
+        ref_row, _ = _get_base_row_for_width(df, width_mm, height_mm)
+        ref_cols = max(1, int(ref_row["cols"]))
+        unit_w_candidates = (df["width"] / df["cols"].replace(0, 1)).round().astype(int)
+        base_unit_w = int(unit_w_candidates.mode().iloc[0]) if not unit_w_candidates.empty else 450
+        cols = max(1, round(width_mm / max(base_unit_w, 1)))
+        col_ratio = cols / ref_cols
+
+        scaled_items = []
+        for model, qty in ref_row["items"]:
+            new_qty = max(1, int(round(qty * col_ratio)))
+            scaled_items.append((model, new_qty))
+
+        joints_per_loc = int(round(int(ref_row["joints"]) * col_ratio))
+        body_weight_per_loc = round(float(ref_row["weight"]) * col_ratio, 1)
+        end_model = str(ref_row["end_model"])
+
+    items_detail = []
+    for model, qty in scaled_items:
+        total_qty = qty * locations
+        unit_w = UNIT_WEIGHTS.get(model, 0.0)
+        items_detail.append({
+            "型番": model,
+            "1箇所台数": qty,
+            "箇所数": locations,
+            "合計台数": total_qty,
+            "単体重量(kg)": unit_w,
+            "小計重量(kg)": round(total_qty * unit_w, 1),
+        })
+
+    total_joints = joints_per_loc * locations
+    joint_weight_per_loc = round(joints_per_loc * JOINT_UNIT_WEIGHT, 1)
+    joint_total_weight = round(total_joints * JOINT_UNIT_WEIGHT, 1)
+
+    # 詳細データテーブル表示用（ジョイント金具行を追加）
+    detail_rows = list(items_detail) + [{
+        "型番": "ジョイント金具",
+        "1箇所台数": joints_per_loc,
+        "箇所数": locations,
+        "合計台数": total_joints,
+        "単体重量(kg)": JOINT_UNIT_WEIGHT,
+        "小計重量(kg)": joint_total_weight,
+    }]
+
+    # スロープ本体重量にジョイント金具の重量を合算
+    weight_per_loc = round(body_weight_per_loc + joint_weight_per_loc, 1)
+    total_weight = round(body_weight_per_loc * locations + joint_total_weight, 1)
+
+    return {
+        "cols": cols,
+        "width": width_mm,
+        "height": height_mm,
+        "locations": locations,
+        "start_model": "OH-100型",
+        "end_model": end_model,
+        "joints_per_loc": joints_per_loc,
+        "total_joints": total_joints,
+        "joint_weight_per_loc": joint_weight_per_loc,
+        "joint_total_weight": joint_total_weight,
+        "weight_per_loc": weight_per_loc,
+        "total_weight": total_weight,
+        "raw_items": scaled_items,
+        "items_df": pd.DataFrame(items_detail),
+        "detail_df": pd.DataFrame(detail_rows),
+    }
+
+
+# ==========================================
+# 3. 簡易図面（平面配置図・側面模式図・明細表）自動描画
+# ==========================================
+def generate_drawing_figure(calc: dict):
+    width_mm = calc["width"]
+    height_mm = calc["height"]
+    locations = calc["locations"]
+    cols = calc["cols"]
+    items = calc["raw_items"]
+    stages = max(1, len(items))
+
+    # 各段の実寸幅（H100=700mm, H150〜500=380mm）と高さ（100〜500mm）を算出
+    stage_specs = []
+    curr_x = 0.0
+    prev_h = 0.0
+    for model_name, qty in items:
+        seg_len = get_stage_length_mm(model_name)
+        seg_h = get_stage_height_mm(model_name)
+        stage_specs.append({
+            "model_name": model_name,
+            "qty": qty,
+            "x_left": curr_x,
+            "x_right": curr_x + seg_len,
+            "length_mm": seg_len,
+            "h_left": prev_h,
+            "h_right": seg_h,
+        })
+        curr_x += seg_len
+        prev_h = seg_h
+
+    total_len_mm = max(curr_x, 700.0)
+    max_h_mm = max(prev_h, float(height_mm), 100.0)
+
+    # ①平面配置図と②側面模式図で共通のX座標範囲（実寸mm）を使用し、各段および全幅を完全一致させる
+    left_pad_x = max(total_len_mm * 0.24, 520.0)
+    right_pad_x = max(total_len_mm * 0.16, 360.0)
+    common_xlim = (-left_pad_x, total_len_mm + right_pad_x)
+
+    # ①平面配置図の縦横比を実寸（1列=450mm、OH-100=700mm、OH-150〜500=380mm）に近づける
+    fig_width = 11.69
+    plan_w_in = 0.56 * fig_width
+    x_span_mm = (total_len_mm + left_pad_x + right_pad_x)
+    inches_per_mm = plan_w_in / x_span_mm
+    row_h_in = max(0.32, min(450.0 * inches_per_mm, 0.72))
+    plan_body_h_in = cols * row_h_in
+    plan_dim_pad_in = 0.75
+    plan_top_pad_in = 0.12
+    plan_h_in = plan_body_h_in + plan_dim_pad_in + plan_top_pad_in
+
+    header_h_in = 1.00
+    top_gap_in = 0.62
+    gap_h_in = 0.42
+    side_h_in = 0.82
+    bottom_margin_in = 0.55
+
+    needed_h_in = header_h_in + 0.16 + top_gap_in + plan_h_in + gap_h_in + side_h_in + bottom_margin_in
+    fig_height = max(8.27, needed_h_in)
+    fig = plt.figure(figsize=(fig_width, fig_height), dpi=150)
+    fig.patch.set_facecolor("white")
+
+    header_h = header_h_in / fig_height
+    header_bottom = 1.0 - header_h - (0.16 / fig_height)
+
+    ax_header = fig.add_axes([0.05, header_bottom, 0.90, header_h])
+    ax_header.axis("off")
+    ax_header.text(
+        0.0, 0.72,
+        f"高耐荷重スロープ 構成図・部材集計表 【 {width_mm} × {height_mm} mm / {locations}箇所 】",
+        fontsize=15, fontweight="bold", color="#1a252f"
+    )
+    summary_txt = (
+        f"開始型番: {calc['start_model']}  ｜  終了型番: {calc['end_model']}  ｜  "
+        f"ジョイント金具: {calc['total_joints']} 本 ({calc['joints_per_loc']}本×{locations}箇所)  ｜  "
+        f"総重量: {calc['total_weight']:,.1f} kg ({calc['weight_per_loc']:,.1f}kg×{locations}箇所)"
+    )
+    ax_header.text(
+        0.0, 0.22, summary_txt, fontsize=10.5, fontweight="bold",
+        bbox=dict(boxstyle="round,pad=0.5", facecolor="#eef4f8", edgecolor="#5c85a6")
+    )
+
+    top_limit = header_bottom - (top_gap_in / fig_height)
+    plan_h = plan_h_in / fig_height
+    plan_bottom = top_limit - plan_h
+    gap_h = gap_h_in / fig_height
+    side_h = side_h_in / fig_height
+    side_bottom = plan_bottom - gap_h - side_h
+    bottom_margin = bottom_margin_in / fig_height
+
+    # --- ① 平面配置図（トップビュー・ジョイント位置） ---
+    ax_plan = fig.add_axes([0.07, plan_bottom, 0.56, plan_h])
+    ax_plan.set_title("① 平面配置図（パネル配列・ジョイント位置イメージ）", fontsize=11, fontweight="bold", loc="left", pad=24)
+
+    joint_x_half = min(total_len_mm * 0.018, 55.0)
+    for s_idx, spec in enumerate(stage_specs):
+        model_name = spec["model_name"]
+        panels_in_row = max(1, spec["qty"])
+        panel_w = cols / panels_in_row
+        x_left = spec["x_left"]
+        seg_len = spec["length_mm"]
+        x_right = spec["x_right"]
+        x_mid = (x_left + x_right) / 2.0
+
+        color = "#d9e8f5" if panel_w == 1 else "#c2ddf2"
+        for p_idx in range(panels_in_row):
+            y0 = p_idx * panel_w
+            rect = patches.Rectangle(
+                (x_left, y0), seg_len, panel_w,
+                linewidth=1.2, edgecolor="#2c3e50", facecolor=color
+            )
+            ax_plan.add_patch(rect)
+
+            lbl = model_name.replace("型", "")
+            if cols <= 8 or p_idx == 0 or p_idx == panels_in_row - 1:
+                if stages >= 8 and seg_len <= 380.0:
+                    fsize = 5.5
+                elif cols <= 6:
+                    fsize = 7.2
+                else:
+                    fsize = 6.0
+                ax_plan.text(x_mid, y0 + panel_w / 2, lbl, ha="center", va="center", fontsize=fsize, color="#1a252f")
+
+        # 横同士（隣り合うパネル）を繋ぐジョイント金具
+        for p_idx in range(1, panels_in_row):
+            y_seam = p_idx * panel_w
+            joint_half = min(0.14 * panel_w, 0.15)
+            ax_plan.plot(
+                [x_mid, x_mid],
+                [y_seam - joint_half, y_seam + joint_half],
+                color="#e74c3c", linewidth=2.4, solid_capstyle="butt"
+            )
+
+        # 段間（前後段の繋ぎ目・横目地）のジョイント金具
+        if s_idx < stages - 1:
+            for c_idx in range(cols):
+                ax_plan.plot([x_right - joint_x_half, x_right + joint_x_half], [c_idx + 0.25, c_idx + 0.25], color="#e74c3c", linewidth=2.2, solid_capstyle="butt")
+                ax_plan.plot([x_right - joint_x_half, x_right + joint_x_half], [c_idx + 0.75, c_idx + 0.75], color="#e74c3c", linewidth=2.2, solid_capstyle="butt")
+
+    # 進行方向寸法線（全幅＝全長mm）
+    dim_y_units = plan_dim_pad_in / row_h_in
+    top_y_units = plan_top_pad_in / row_h_in
+    ax_plan.annotate("", xy=(0.0, -dim_y_units * 0.32), xytext=(total_len_mm, -dim_y_units * 0.32), arrowprops=dict(arrowstyle="<->", color="#333333", lw=1.2))
+    ax_plan.text(
+        total_len_mm / 2.0, -dim_y_units * 0.72,
+        f"スロープ進行方向（全 {stages} 段：{calc['start_model']} ～ {calc['end_model']} ／ 全長 {int(total_len_mm):,} mm）",
+        ha="center", va="center", fontsize=9
+    )
+
+    # 巾寸法線
+    w_dim_x = -left_pad_x * 0.22
+    ax_plan.annotate("", xy=(w_dim_x, 0), xytext=(w_dim_x, cols), arrowprops=dict(arrowstyle="<->", color="#333333", lw=1.2))
+    ax_plan.text(w_dim_x - left_pad_x * 0.12, cols / 2, f"巾 {width_mm} mm\n({cols}列相当)", ha="right", va="center", fontsize=9)
+
+    # 凡例を図面描画領域の外側（上側）に配置し、列数が増えてもパネルとかぶらないようにする
+    ax_plan.plot([], [], color="#e74c3c", linewidth=2.5, label=f"ジョイント金具箇所（計 {calc['joints_per_loc']} 本/箇所）")
+    ax_plan.legend(
+        loc="lower left",
+        bbox_to_anchor=(0.0, 1.01),
+        fontsize=8,
+        frameon=True,
+        borderaxespad=0.0,
+    )
+
+    ax_plan.set_xlim(*common_xlim)
+    ax_plan.set_ylim(-dim_y_units, cols + top_y_units)
+    ax_plan.axis("off")
+
+    # --- ② 側面模式図（実寸幅：H100=700mm, H150〜500=380mm／高さを約1/4下げて緩やかな傾斜に調整） ---
+    ax_side = fig.add_axes([0.07, side_bottom, 0.56, side_h])
+    ax_side.set_title("② 側面模式図（段差・高さ構成イメージ）", fontsize=10.5, fontweight="bold", loc="left", pad=4)
+
+    for s_idx, spec in enumerate(stage_specs):
+        x_left = spec["x_left"]
+        x_right = spec["x_right"]
+        seg_len = spec["length_mm"]
+        y_left = spec["h_left"]
+        y_right = spec["h_right"]
+        h_val = int(round(y_right))
+
+        poly = patches.Polygon(
+            [[x_left, 0.0], [x_right, 0.0], [x_right, y_right], [x_left, y_left]],
+            closed=True, facecolor="#dce6f1", edgecolor="#2c3e50", linewidth=1.2
+        )
+        ax_side.add_patch(poly)
+
+        if s_idx == 0:
+            x_lbl = x_left + seg_len * 0.66
+            y_lbl = y_right * 0.28
+        else:
+            x_lbl = (x_left + x_right) / 2.0
+            y_lbl = (y_left + y_right) * 0.26
+
+        fsize_side = 6.0 if stages >= 8 else 6.8
+        ax_side.text(x_lbl, y_lbl, f"H{h_val}", ha="center", va="center", fontsize=fsize_side, color="#1a252f")
+
+        ax_side.text(
+            (x_left + x_right) / 2.0, -max_h_mm * 0.14,
+            f"{int(seg_len)}",
+            ha="center", va="top", fontsize=6.0, color="#555555"
+        )
+
+    dim_x = total_len_mm + right_pad_x * 0.22
+    ax_side.annotate("", xy=(dim_x, 0.0), xytext=(dim_x, max_h_mm), arrowprops=dict(arrowstyle="<->", color="#333333", lw=1.2))
+    ax_side.text(dim_x + right_pad_x * 0.12, max_h_mm / 2.0, f"高さ\n{height_mm} mm", ha="left", va="center", fontsize=8.5)
+
+    ax_side.plot([-left_pad_x * 0.12, total_len_mm + right_pad_x * 0.38], [0.0, 0.0], color="#555555", linewidth=1.5)
+
+    ax_side.set_xlim(*common_xlim)
+    ax_side.set_ylim(-max_h_mm * 0.36, max_h_mm * 1.18)
+    ax_side.axis("off")
+
+    # --- ③ 使用製品・数量明細表 ---
+    tbl_h = top_limit - bottom_margin
+    ax_tbl = fig.add_axes([0.67, bottom_margin, 0.28, tbl_h])
+    ax_tbl.axis("off")
+    ax_tbl.set_title("③ 使用製品・数量明細", fontsize=11, fontweight="bold", loc="left", pad=10)
+
+    table_data = [["型番", "1箇所台数", f"合計({locations}箇所)", "小計重量(kg)"]]
+    for _, r in calc["items_df"].iterrows():
+        table_data.append([
+            r["型番"],
+            f"{r['1箇所台数']} 台",
+            f"{r['合計台数']} 台",
+            f"{r['小計重量(kg)']:,.1f}",
+        ])
+    joint_weight_kg = calc.get("joint_total_weight", round(calc["total_joints"] * JOINT_UNIT_WEIGHT, 1))
+    table_data.append(["ジョイント金具", f"{calc['joints_per_loc']} 本", f"{calc['total_joints']} 本", f"{joint_weight_kg:,.1f}"])
+    table_data.append(["合計", "-", "-", f"{calc['total_weight']:,.1f} kg"])
+
+    tbl = ax_tbl.table(
+        cellText=table_data[1:], colLabels=table_data[0],
+        loc="upper center", cellLoc="center", colWidths=[0.28, 0.22, 0.25, 0.25]
+    )
+    tbl.auto_set_font_size(False)
+    tbl.set_fontsize(8.5)
+    tbl.scale(1.0, 1.55)
+
+    for (row, col), cell in tbl.get_celld().items():
+        if row == 0:
+            cell.set_facecolor("#2c3e50")
+            cell.get_text().set_color("white")
+            cell.get_text().set_weight("bold")
+        elif row == len(table_data) - 1:
+            cell.set_facecolor("#eef4f8")
+            cell.get_text().set_weight("bold")
+        elif row == len(table_data) - 2:
+            cell.set_facecolor("#fdf2e9")
+        cell.set_edgecolor("#bdc3c7")
+
+    return fig
+
+
+def _format_width_option(opt) -> str:
+    s = str(opt).strip()
+    if "列" in s:
+        return s
+    m = re.search(r"\d+", s)
+    if m:
+        w = int(m.group(0))
+        cols = max(1, round(w / 450))
+        return f"{w}（{cols}列）"
+    return s
+
+
+def _normalize_to_450_multiple(raw_val, fallback: int = 1800):
+    if raw_val is None:
+        return fallback, None
+    s = str(raw_val).strip()
+    m = re.match(r"^\s*([0-9０-９]+)", s)
+    if not m:
+        return fallback, "数値として認識できなかったため、直前の有効な値または既定値を維持しました。"
+    try:
+        num = int(m.group(1))
+    except (ValueError, TypeError):
+        return fallback, "数値として認識できなかったため、直前の有効な値または既定値を維持しました。"
+
+    if num < 450:
+        snapped = 450
+        return snapped, f"巾は450 mm以上の450の倍数が必要なため、{snapped} mm に自動補正しました。"
+
+    remainder = num % 450
+    if remainder != 0:
+        snapped = int(round(num / 450.0) * 450)
+        snapped = max(450, snapped)
+        return snapped, f"自由入力は450の倍数が必要なため、{num} mm を {snapped} mm に自動補正しました。"
+
+    return num, None
+
+
+# ==========================================
+# 4. Streamlit 画面レイアウト
+# ==========================================
+st.set_page_config(page_title=f"高耐荷重スロープ 算出・簡易図面自動生成【{APP_VERSION}】", layout="wide")
+
+st.markdown("""
+<style>
+@media print {
+    section[data-testid="stSidebar"], .stButton, .stDownloadButton, header, footer {
+        display: none !important;
+    }
+    .main .block-container {
+        padding-top: 0 !important;
+        max-width: 100% !important;
+    }
+}
+</style>
+""", unsafe_allow_html=True)
+
+st.title(f"高耐荷重スロープ 算出・簡易図面自動生成【{APP_VERSION}】")
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MASTER_JSON = find_master_json(BASE_DIR)
+
+if not MASTER_JSON:
+    st.error(
+        "マスターJSONファイル（master_data.json）が見つかりません。\n"
+        "export_master_json.py を実行して master_data.json を生成し、"
+        f"以下のフォルダに配置してください:\n{os.path.join(BASE_DIR, 'master_data.json')}"
+    )
+    st.stop()
+
+df_master = load_master_data(MASTER_JSON)
+
+# --- サイドバー：入力条件 ---
+with st.sidebar:
+    st.header("条件入力")
+    base_widths = sorted(int(w) for w in df_master["width"].unique() if int(w) <= 9900)
+    step_widths = list(range(450, 9901, 450))
+    combo_widths = sorted(set(base_widths + step_widths))
+    if not combo_widths:
+        combo_widths = [900, 1800, 9900]
+
+    default_w = 1800 if 1800 in combo_widths else combo_widths[0]
+    if "last_valid_width" not in st.session_state:
+        st.session_state["last_valid_width"] = default_w
+
+    raw_width_choice = st.selectbox(
+        "巾 (mm)",
+        combo_widths,
+        index=combo_widths.index(default_w) if default_w in combo_widths else 0,
+        format_func=_format_width_option,
+        accept_new_options=True,
+        help="9900 mm までの候補を選択するか、直接 11250 などの数値を入力して Enter を押してください（450の倍数）。"
+    )
+    st.caption("450の倍数で自由入力可")
+
+    selected_width, width_notice = _normalize_to_450_multiple(
+        raw_width_choice, fallback=int(st.session_state["last_valid_width"])
+    )
+    st.session_state["last_valid_width"] = selected_width
+    if width_notice:
+        st.info(width_notice)
+
+    matching_h = df_master[df_master["width"] == selected_width]["height"].unique()
+    if len(matching_h) > 0:
+        valid_heights = sorted(matching_h)
+    else:
+        valid_heights = sorted(df_master["height"].unique())
+
+    selected_height = st.selectbox("高さ (mm)", valid_heights, index=len(valid_heights) - 1)
+
+    locations = st.number_input("箇所数", min_value=1, max_value=100, value=1, step=1)
+
+# --- 算出実行 ---
+calc_result = calculate_slope(df_master, selected_width, selected_height, locations)
+
+# --- サマリー表示 ---
+c1, c2, c3, c4 = st.columns([1.4, 1, 1, 1])
+with c1:
+    st.caption("開始 ～ 終了型番")
+    st.markdown(
+        f"<div style='font-size:1.35rem;font-weight:700;line-height:1.3;padding:0.2rem 0;'>"
+        f"{calc_result['start_model']} ～ {calc_result['end_model']}</div>",
+        unsafe_allow_html=True,
+    )
+c2.metric("ジョイント金具数", f"{calc_result['total_joints']} 本", f"1箇所あたり {calc_result['joints_per_loc']} 本")
+c3.metric("スロープ総重量", f"{calc_result['total_weight']:,.1f} kg", f"1箇所あたり {calc_result['weight_per_loc']:,.1f} kg")
+c4.metric("構成列数・段数", f"{calc_result['cols']} 列 × {len(calc_result['raw_items'])} 段")
+
+# --- 図面描画＆PDF・画像出力 ---
+fig = generate_drawing_figure(calc_result)
+
+pdf_buf = io.BytesIO()
+fig.savefig(pdf_buf, format="pdf", bbox_inches="tight")
+pdf_buf.seek(0)
+
+png_buf = io.BytesIO()
+fig.savefig(png_buf, format="png", dpi=200, bbox_inches="tight")
+png_buf.seek(0)
+
+col_dl1, col_dl2, _ = st.columns([1, 1, 3])
+with col_dl1:
+    st.download_button(
+        label="📄 PDFでダウンロード",
+        data=pdf_buf,
+        file_name=f"高耐荷重スロープ_{selected_width}x{selected_height}_{locations}箇所.pdf",
+        mime="application/pdf",
+        width="stretch",
+    )
+with col_dl2:
+    st.download_button(
+        label="🖼️ PNG画像でダウンロード",
+        data=png_buf,
+        file_name=f"高耐荷重スロープ_{selected_width}x{selected_height}_{locations}箇所.png",
+        mime="image/png",
+        width="stretch",
+    )
+
+st.pyplot(fig, width="stretch")
+
+with st.expander("使用製品・重量の詳細データテーブルを表示"):
+    st.dataframe(calc_result["detail_df"], width="stretch", hide_index=True)
