@@ -26,10 +26,10 @@ def require_password() -> None:
     if st.session_state.get("slope_auth_ok"):
         return
 
-    st.subheader("ログイン")
+    st.subheader("高耐荷重スロープ 算出・簡易図面自動生成 ログイン")
     with st.form("slope_login_form", clear_on_submit=False):
         entered = st.text_input("パスワード", type="password")
-        submitted = st.form_submit_button("入室")
+        submitted = st.form_submit_button("ログイン")
 
     if submitted:
         if hmac.compare_digest(entered, str(expected)):
