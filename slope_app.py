@@ -1,3 +1,4 @@
+import hmac
 import io
 import json
 import os
@@ -11,7 +12,33 @@ import matplotlib.font_manager as fm
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
-APP_VERSION = "v3"
+APP_VERSION = "v4"
+
+
+# ==========================================
+# 0. パスワード認証（st.secrets 利用）
+# ==========================================
+def require_password() -> None:
+    expected = st.secrets.get("APP_PASSWORD", "")
+    if not expected:
+        return
+
+    if st.session_state.get("slope_auth_ok"):
+        return
+
+    st.subheader("ログイン")
+    with st.form("slope_login_form", clear_on_submit=False):
+        entered = st.text_input("パスワード", type="password")
+        submitted = st.form_submit_button("入室")
+
+    if submitted:
+        if hmac.compare_digest(entered, str(expected)):
+            st.session_state["slope_auth_ok"] = True
+            st.rerun()
+        else:
+            st.error("パスワードが違います。")
+
+    st.stop()
 
 
 # ==========================================
@@ -162,7 +189,6 @@ def calculate_slope(df: pd.DataFrame, width_mm: int, height_mm: int, locations: 
     joint_weight_per_loc = round(joints_per_loc * JOINT_UNIT_WEIGHT, 1)
     joint_total_weight = round(total_joints * JOINT_UNIT_WEIGHT, 1)
 
-    # 詳細データテーブル表示用（ジョイント金具行を追加）
     detail_rows = list(items_detail) + [{
         "型番": "ジョイント金具",
         "1箇所台数": joints_per_loc,
@@ -172,7 +198,6 @@ def calculate_slope(df: pd.DataFrame, width_mm: int, height_mm: int, locations: 
         "小計重量(kg)": joint_total_weight,
     }]
 
-    # スロープ本体重量にジョイント金具の重量を合算
     weight_per_loc = round(body_weight_per_loc + joint_weight_per_loc, 1)
     total_weight = round(body_weight_per_loc * locations + joint_total_weight, 1)
 
@@ -206,7 +231,6 @@ def generate_drawing_figure(calc: dict):
     items = calc["raw_items"]
     stages = max(1, len(items))
 
-    # 各段の実寸幅（H100=700mm, H150〜500=380mm）と高さ（100〜500mm）を算出
     stage_specs = []
     curr_x = 0.0
     prev_h = 0.0
@@ -228,12 +252,10 @@ def generate_drawing_figure(calc: dict):
     total_len_mm = max(curr_x, 700.0)
     max_h_mm = max(prev_h, float(height_mm), 100.0)
 
-    # ①平面配置図と②側面模式図で共通のX座標範囲（実寸mm）を使用し、各段および全幅を完全一致させる
     left_pad_x = max(total_len_mm * 0.24, 520.0)
     right_pad_x = max(total_len_mm * 0.16, 360.0)
     common_xlim = (-left_pad_x, total_len_mm + right_pad_x)
 
-    # ①平面配置図の縦横比を実寸（1列=450mm、OH-100=700mm、OH-150〜500=380mm）に近づける
     fig_width = 11.69
     plan_w_in = 0.56 * fig_width
     x_span_mm = (total_len_mm + left_pad_x + right_pad_x)
@@ -283,7 +305,7 @@ def generate_drawing_figure(calc: dict):
     side_bottom = plan_bottom - gap_h - side_h
     bottom_margin = bottom_margin_in / fig_height
 
-    # --- ① 平面配置図（トップビュー・ジョイント位置） ---
+    # --- ① 平面配置図 ---
     ax_plan = fig.add_axes([0.07, plan_bottom, 0.56, plan_h])
     ax_plan.set_title("① 平面配置図（パネル配列・ジョイント位置イメージ）", fontsize=11, fontweight="bold", loc="left", pad=24)
 
@@ -316,7 +338,6 @@ def generate_drawing_figure(calc: dict):
                     fsize = 6.0
                 ax_plan.text(x_mid, y0 + panel_w / 2, lbl, ha="center", va="center", fontsize=fsize, color="#1a252f")
 
-        # 横同士（隣り合うパネル）を繋ぐジョイント金具
         for p_idx in range(1, panels_in_row):
             y_seam = p_idx * panel_w
             joint_half = min(0.14 * panel_w, 0.15)
@@ -326,13 +347,11 @@ def generate_drawing_figure(calc: dict):
                 color="#e74c3c", linewidth=2.4, solid_capstyle="butt"
             )
 
-        # 段間（前後段の繋ぎ目・横目地）のジョイント金具
         if s_idx < stages - 1:
             for c_idx in range(cols):
                 ax_plan.plot([x_right - joint_x_half, x_right + joint_x_half], [c_idx + 0.25, c_idx + 0.25], color="#e74c3c", linewidth=2.2, solid_capstyle="butt")
                 ax_plan.plot([x_right - joint_x_half, x_right + joint_x_half], [c_idx + 0.75, c_idx + 0.75], color="#e74c3c", linewidth=2.2, solid_capstyle="butt")
 
-    # 進行方向寸法線（全幅＝全長mm）
     dim_y_units = plan_dim_pad_in / row_h_in
     top_y_units = plan_top_pad_in / row_h_in
     ax_plan.annotate("", xy=(0.0, -dim_y_units * 0.32), xytext=(total_len_mm, -dim_y_units * 0.32), arrowprops=dict(arrowstyle="<->", color="#333333", lw=1.2))
@@ -342,12 +361,10 @@ def generate_drawing_figure(calc: dict):
         ha="center", va="center", fontsize=9
     )
 
-    # 巾寸法線
     w_dim_x = -left_pad_x * 0.22
     ax_plan.annotate("", xy=(w_dim_x, 0), xytext=(w_dim_x, cols), arrowprops=dict(arrowstyle="<->", color="#333333", lw=1.2))
     ax_plan.text(w_dim_x - left_pad_x * 0.12, cols / 2, f"巾 {width_mm} mm\n({cols}列相当)", ha="right", va="center", fontsize=9)
 
-    # 凡例を図面描画領域の外側（上側）に配置し、列数が増えてもパネルとかぶらないようにする
     ax_plan.plot([], [], color="#e74c3c", linewidth=2.5, label=f"ジョイント金具箇所（計 {calc['joints_per_loc']} 本/箇所）")
     ax_plan.legend(
         loc="lower left",
@@ -361,7 +378,7 @@ def generate_drawing_figure(calc: dict):
     ax_plan.set_ylim(-dim_y_units, cols + top_y_units)
     ax_plan.axis("off")
 
-    # --- ② 側面模式図（実寸幅：H100=700mm, H150〜500=380mm／高さを約1/4下げて緩やかな傾斜に調整） ---
+    # --- ② 側面模式図 ---
     ax_side = fig.add_axes([0.07, side_bottom, 0.56, side_h])
     ax_side.set_title("② 側面模式図（段差・高さ構成イメージ）", fontsize=10.5, fontweight="bold", loc="left", pad=4)
 
@@ -487,6 +504,7 @@ def _normalize_to_450_multiple(raw_val, fallback: int = 1800):
 # 4. Streamlit 画面レイアウト
 # ==========================================
 st.set_page_config(page_title=f"高耐荷重スロープ 算出・簡易図面自動生成【{APP_VERSION}】", layout="wide")
+require_password()
 
 st.markdown("""
 <style>
@@ -556,6 +574,10 @@ with st.sidebar:
     selected_height = st.selectbox("高さ (mm)", valid_heights, index=len(valid_heights) - 1)
 
     locations = st.number_input("箇所数", min_value=1, max_value=100, value=1, step=1)
+
+    if st.secrets.get("APP_PASSWORD") and st.button("ログアウト"):
+        st.session_state["slope_auth_ok"] = False
+        st.rerun()
 
 # --- 算出実行 ---
 calc_result = calculate_slope(df_master, selected_width, selected_height, locations)
