@@ -13,7 +13,7 @@ import matplotlib.font_manager as fm
 
 warnings.filterwarnings("ignore", category=UserWarning)
 
-APP_VERSION = "v4"
+APP_VERSION = "v6"
 
 
 # ==========================================
@@ -43,7 +43,7 @@ def require_password() -> None:
 
 
 # ==========================================
-# 1. 日本語フォント自動設定
+# 1. 日本語フォント自動設定・商品マスタ定義
 # ==========================================
 def setup_japanese_font():
     candidates = [
@@ -76,6 +76,20 @@ UNIT_WEIGHTS = {
 
 # ジョイント金具 単体重量 (kg/本)
 JOINT_UNIT_WEIGHT = 0.4
+
+# Access T_商品マスタ 対応表
+ACCESS_PRODUCT_MASTER = {
+    "OH-100型": {"品名ID": 6, "品名": "床段ｶﾞｰﾄﾞ", "商品ID": 18806, "規格寸法": "OH-100"},
+    "OH-150型": {"品名ID": 7, "品名": "床段ｶﾞｰﾄﾞ補足用", "商品ID": 18807, "規格寸法": "OH-150"},
+    "OH-200型": {"品名ID": 7, "品名": "床段ｶﾞｰﾄﾞ補足用", "商品ID": 18808, "規格寸法": "OH-200"},
+    "OH-250型": {"品名ID": 7, "品名": "床段ｶﾞｰﾄﾞ補足用", "商品ID": 18809, "規格寸法": "OH-250"},
+    "OH-300型": {"品名ID": 7, "品名": "床段ｶﾞｰﾄﾞ補足用", "商品ID": 18810, "規格寸法": "OH-300"},
+    "OH-350型": {"品名ID": 7, "品名": "床段ｶﾞｰﾄﾞ補足用", "商品ID": 18811, "規格寸法": "OH-350"},
+    "OH-400型": {"品名ID": 7, "品名": "床段ｶﾞｰﾄﾞ補足用", "商品ID": 18812, "規格寸法": "OH-400"},
+    "OH-450型": {"品名ID": 7, "品名": "床段ｶﾞｰﾄﾞ補足用", "商品ID": 18813, "規格寸法": "OH-450"},
+    "OH-500型": {"品名ID": 7, "品名": "床段ｶﾞｰﾄﾞ補足用", "商品ID": 18814, "規格寸法": "OH-500"},
+    "ジョイント金具": {"品名ID": 3, "品名": "ｼﾞｮｲﾝﾄ金具", "商品ID": 18831, "規格寸法": "OH連結用"},
+}
 
 
 # 各型番の進行方向長さ (mm)
@@ -217,6 +231,89 @@ def calculate_slope(df: pd.DataFrame, width_mm: int, height_mm: int, locations: 
         "items_df": pd.DataFrame(items_detail),
         "detail_df": pd.DataFrame(detail_rows),
     }
+
+
+# ==========================================
+# 2.5. Access 見積書取込用 CSV 生成（10列・UTF-8 BOM付）
+# ==========================================
+def build_access_estimate_df(
+    calc: dict,
+    customer_name: str,
+    branch_name: str,
+    site_name: str,
+    joint_item_category: str = "買戻し",
+) -> pd.DataFrame:
+    rows = []
+    cust = customer_name.strip()
+    branch = branch_name.strip()
+    site = site_name.strip()
+
+    # スロープ本体：型番ごとに「賃貸料」「基本料」の2行を出力
+    for _, r in calc["items_df"].iterrows():
+        model = str(r["型番"])
+        qty = int(r["合計台数"])
+        if qty <= 0:
+            continue
+        master = ACCESS_PRODUCT_MASTER.get(
+            model,
+            {"品名ID": "", "品名": model, "商品ID": "", "規格寸法": model.replace("型", "")},
+        )
+        for item_cat in ("賃貸料", "基本料"):
+            rows.append({
+                "顧客名": cust,
+                "支店名": branch,
+                "作業所名": site,
+                "項目名": item_cat,
+                "品名ID": master["品名ID"],
+                "品名": master["品名"],
+                "商品ID": master["商品ID"],
+                "規格寸法": master["規格寸法"],
+                "単位": "",
+                "数量": qty,
+            })
+
+    # ジョイント金具
+    total_joints = int(calc["total_joints"])
+    if total_joints > 0:
+        j_master = ACCESS_PRODUCT_MASTER["ジョイント金具"]
+        rows.append({
+            "顧客名": cust,
+            "支店名": branch,
+            "作業所名": site,
+            "項目名": joint_item_category,
+            "品名ID": j_master["品名ID"],
+            "品名": j_master["品名"],
+            "商品ID": j_master["商品ID"],
+            "規格寸法": j_master["規格寸法"],
+            "単位": "",
+            "数量": total_joints,
+        })
+
+    cols = ["顧客名", "支店名", "作業所名", "項目名", "品名ID", "品名", "商品ID", "規格寸法", "単位", "数量"]
+    return pd.DataFrame(rows, columns=cols)
+
+
+def _sanitize_filename_part(text: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", text.strip())
+    return cleaned.strip("_")
+
+
+def build_estimate_csv_filename(
+    customer_name: str,
+    branch_name: str,
+    site_name: str,
+    width_mm: int,
+    height_mm: int,
+    locations: int,
+) -> str:
+    parts = [
+        _sanitize_filename_part(customer_name),
+        _sanitize_filename_part(branch_name),
+        _sanitize_filename_part(site_name),
+    ]
+    prefix = "_".join(p for p in parts if p)
+    base = f"高耐荷重スロープ_{width_mm}x{height_mm}_{locations}箇所_見積.csv"
+    return f"{prefix}_{base}" if prefix else base
 
 
 # ==========================================
@@ -579,12 +676,43 @@ with st.sidebar:
 
     locations = st.number_input("箇所数", min_value=1, max_value=100, value=1, step=1)
 
-    if st.secrets.get("APP_PASSWORD") and st.button("ログアウト"):
-        st.session_state["slope_auth_ok"] = False
-        st.rerun()
+    st.divider()
+    st.subheader("Access見積CSV連携")
+    customer_name = st.text_input("顧客名", value="", placeholder="例：〇〇建設株式会社")
+    branch_name = st.text_input("支店名", value="", placeholder="例：東京支店")
+    site_name = st.text_input("作業所名", value="", placeholder="例：〇〇ビル新築工事")
+    joint_item_category = st.selectbox(
+        "ジョイント金具の項目名",
+        ["買戻し", "売渡し", "賃貸料"],
+        index=0,
+    )
+
+    if st.secrets.get("APP_PASSWORD"):
+        st.divider()
+        if st.button("ログアウト"):
+            st.session_state["slope_auth_ok"] = False
+            st.rerun()
 
 # --- 算出実行 ---
 calc_result = calculate_slope(df_master, effective_width, selected_height, locations)
+
+# --- Access 見積書取込用 CSV 作成 ---
+estimate_csv_df = build_access_estimate_df(
+    calc_result,
+    customer_name=customer_name,
+    branch_name=branch_name,
+    site_name=site_name,
+    joint_item_category=joint_item_category,
+)
+csv_bytes = estimate_csv_df.to_csv(index=False).encode("utf-8-sig")
+csv_filename = build_estimate_csv_filename(
+    customer_name=customer_name,
+    branch_name=branch_name,
+    site_name=site_name,
+    width_mm=effective_width,
+    height_mm=selected_height,
+    locations=locations,
+)
 
 # --- サマリー表示 ---
 c1, c2, c3, c4 = st.columns([1.4, 1, 1, 1])
@@ -599,7 +727,7 @@ c2.metric("ジョイント金具数", f"{calc_result['total_joints']} 本", f"1�
 c3.metric("スロープ総重量", f"{calc_result['total_weight']:,.1f} kg", f"1箇所あたり {calc_result['weight_per_loc']:,.1f} kg")
 c4.metric("構成列数・段数", f"{calc_result['cols']} 列 × {len(calc_result['raw_items'])} 段")
 
-# --- 図面描画＆PDF・画像出力 ---
+# --- 図面描画＆PDF・画像・CSV出力 ---
 fig = generate_drawing_figure(calc_result)
 
 pdf_buf = io.BytesIO()
@@ -610,7 +738,7 @@ png_buf = io.BytesIO()
 fig.savefig(png_buf, format="png", dpi=200, bbox_inches="tight")
 png_buf.seek(0)
 
-col_dl1, col_dl2, _ = st.columns([1, 1, 3])
+col_dl1, col_dl2, col_dl3, _ = st.columns([1, 1, 1.2, 1.8])
 with col_dl1:
     st.download_button(
         label="📄 PDFでダウンロード",
@@ -627,8 +755,20 @@ with col_dl2:
         mime="image/png",
         width="stretch",
     )
+with col_dl3:
+    st.download_button(
+        label="📥 Access見積CSVをダウンロード",
+        data=csv_bytes,
+        file_name=csv_filename,
+        mime="text/csv",
+        width="stretch",
+    )
 
 st.pyplot(fig, width="stretch")
 
 with st.expander("使用製品・重量の詳細データテーブルを表示"):
     st.dataframe(calc_result["detail_df"], width="stretch", hide_index=True)
+
+with st.expander("Access見積取込用CSVのプレビューを表示"):
+    st.caption(f"ファイル名: `{csv_filename}`（UTF-8 BOM付き・10列）")
+    st.dataframe(estimate_csv_df, width="stretch", hide_index=True)
