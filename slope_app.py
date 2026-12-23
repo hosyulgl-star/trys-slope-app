@@ -1,6 +1,7 @@
 import hmac
 import io
 import json
+import math
 import os
 import re
 import warnings
@@ -91,6 +92,11 @@ def get_stage_height_mm(model_name: str) -> float:
     return float(int(m.group(1))) if m else 100.0
 
 
+def get_model_col_span(model_name: str) -> int:
+    """各型番の巾方向占有列数（1列=450mm）。OH-100〜300型は1列、OH-350〜500型は2列。"""
+    return 2 if get_stage_height_mm(model_name) >= 350.0 else 1
+
+
 # ==========================================
 # 2. マスターデータ読み込み・算出ロジック
 # ==========================================
@@ -127,23 +133,16 @@ def load_master_data(json_path: str) -> pd.DataFrame:
     return pd.DataFrame(normalized)
 
 
-def _get_base_row_for_width(df: pd.DataFrame, width_mm: int, height_mm: int):
+def _get_base_row_for_height(df: pd.DataFrame, width_mm: int, height_mm: int):
     same_h = df[df["height"] == height_mm]
     if same_h.empty:
         available_h = sorted(df["height"].unique())
         closest_h = min(available_h, key=lambda x: abs(x - height_mm))
         same_h = df[df["height"] == closest_h]
 
-    unit_w_candidates = (df["width"] / df["cols"].replace(0, 1)).round().astype(int)
-    base_unit_w = int(unit_w_candidates.mode().iloc[0]) if not unit_w_candidates.empty else 450
-    base_unit_w = max(base_unit_w, 1)
-
-    target_cols = max(1, round(width_mm / base_unit_w))
+    target_cols = max(1, round(width_mm / 450))
     best_idx = (same_h["cols"] - target_cols).abs().argsort().iloc[0]
-    ref_row = same_h.iloc[best_idx]
-    ref_cols = max(1, int(ref_row["cols"]))
-    scale = target_cols / ref_cols
-    return ref_row, scale
+    return same_h.iloc[best_idx]
 
 
 def calculate_slope(df: pd.DataFrame, width_mm: int, height_mm: int, locations: int) -> dict:
@@ -153,29 +152,28 @@ def calculate_slope(df: pd.DataFrame, width_mm: int, height_mm: int, locations: 
         cols = int(row["cols"])
         scaled_items = list(row["items"])
         joints_per_loc = int(row["joints"])
-        body_weight_per_loc = float(row["weight"])
         end_model = str(row["end_model"])
     else:
-        ref_row, _ = _get_base_row_for_width(df, width_mm, height_mm)
-        ref_cols = max(1, int(ref_row["cols"]))
-        unit_w_candidates = (df["width"] / df["cols"].replace(0, 1)).round().astype(int)
-        base_unit_w = int(unit_w_candidates.mode().iloc[0]) if not unit_w_candidates.empty else 450
-        cols = max(1, round(width_mm / max(base_unit_w, 1)))
-        col_ratio = cols / ref_cols
-
+        ref_row = _get_base_row_for_height(df, width_mm, height_mm)
+        cols = max(1, round(width_mm / 450))
         scaled_items = []
-        for model, qty in ref_row["items"]:
-            new_qty = max(1, int(round(qty * col_ratio)))
-            scaled_items.append((model, new_qty))
+        for model, _ in ref_row["items"]:
+            col_span = get_model_col_span(model)
+            qty = max(1, cols // col_span)
+            scaled_items.append((model, qty))
 
-        joints_per_loc = int(round(int(ref_row["joints"]) * col_ratio))
-        body_weight_per_loc = round(float(ref_row["weight"]) * col_ratio, 1)
+        stages = len(scaled_items)
+        inter_stage_joints = 2 * cols * max(0, stages - 1)
+        intra_stage_joints = sum(max(0, qty - 1) for _, qty in scaled_items)
+        joints_per_loc = inter_stage_joints + intra_stage_joints
         end_model = str(ref_row["end_model"])
 
     items_detail = []
+    body_weight_per_loc = 0.0
     for model, qty in scaled_items:
         total_qty = qty * locations
         unit_w = UNIT_WEIGHTS.get(model, 0.0)
+        body_weight_per_loc += qty * unit_w
         items_detail.append({
             "型番": model,
             "1箇所台数": qty,
@@ -185,6 +183,7 @@ def calculate_slope(df: pd.DataFrame, width_mm: int, height_mm: int, locations: 
             "小計重量(kg)": round(total_qty * unit_w, 1),
         })
 
+    body_weight_per_loc = round(body_weight_per_loc, 1)
     total_joints = joints_per_loc * locations
     joint_weight_per_loc = round(joints_per_loc * JOINT_UNIT_WEIGHT, 1)
     joint_total_weight = round(total_joints * JOINT_UNIT_WEIGHT, 1)
@@ -240,6 +239,7 @@ def generate_drawing_figure(calc: dict):
         stage_specs.append({
             "model_name": model_name,
             "qty": qty,
+            "col_span": get_model_col_span(model_name),
             "x_left": curr_x,
             "x_right": curr_x + seg_len,
             "length_mm": seg_len,
@@ -313,7 +313,7 @@ def generate_drawing_figure(calc: dict):
     for s_idx, spec in enumerate(stage_specs):
         model_name = spec["model_name"]
         panels_in_row = max(1, spec["qty"])
-        panel_w = cols / panels_in_row
+        panel_w = spec["col_span"]
         x_left = spec["x_left"]
         seg_len = spec["length_mm"]
         x_right = spec["x_right"]
@@ -556,7 +556,7 @@ with st.sidebar:
         accept_new_options=True,
         help="9900 mm までの候補を選択するか、直接 11250 などの数値を入力して Enter を押してください（450の倍数）。"
     )
-    st.caption("450の倍数で自由入力可")
+    st.caption("450の倍数で自由入力可（高さ350mm以上は900mm単位へ自動切り上げ）")
 
     selected_width, width_notice = _normalize_to_450_multiple(
         raw_width_choice, fallback=int(st.session_state["last_valid_width"])
@@ -565,13 +565,17 @@ with st.sidebar:
     if width_notice:
         st.info(width_notice)
 
-    matching_h = df_master[df_master["width"] == selected_width]["height"].unique()
-    if len(matching_h) > 0:
-        valid_heights = sorted(matching_h)
-    else:
-        valid_heights = sorted(df_master["height"].unique())
-
+    valid_heights = sorted(int(h) for h in df_master["height"].unique())
     selected_height = st.selectbox("高さ (mm)", valid_heights, index=len(valid_heights) - 1)
+
+    effective_width = selected_width
+    if selected_height >= 350 and effective_width % 900 != 0:
+        effective_width = math.ceil(effective_width / 900) * 900
+        st.info(
+            f"高さ {selected_height} mm は900 mm（2列）単位の部材を使用するため、"
+            f"巾 {selected_width:,} mm（{selected_width // 450}列）を "
+            f"{effective_width:,} mm（{effective_width // 450}列）へ切り上げて算出しました。"
+        )
 
     locations = st.number_input("箇所数", min_value=1, max_value=100, value=1, step=1)
 
@@ -580,7 +584,7 @@ with st.sidebar:
         st.rerun()
 
 # --- 算出実行 ---
-calc_result = calculate_slope(df_master, selected_width, selected_height, locations)
+calc_result = calculate_slope(df_master, effective_width, selected_height, locations)
 
 # --- サマリー表示 ---
 c1, c2, c3, c4 = st.columns([1.4, 1, 1, 1])
@@ -611,7 +615,7 @@ with col_dl1:
     st.download_button(
         label="📄 PDFでダウンロード",
         data=pdf_buf,
-        file_name=f"高耐荷重スロープ_{selected_width}x{selected_height}_{locations}箇所.pdf",
+        file_name=f"高耐荷重スロープ_{effective_width}x{selected_height}_{locations}箇所.pdf",
         mime="application/pdf",
         width="stretch",
     )
@@ -619,7 +623,7 @@ with col_dl2:
     st.download_button(
         label="🖼️ PNG画像でダウンロード",
         data=png_buf,
-        file_name=f"高耐荷重スロープ_{selected_width}x{selected_height}_{locations}箇所.png",
+        file_name=f"高耐荷重スロープ_{effective_width}x{selected_height}_{locations}箇所.png",
         mime="image/png",
         width="stretch",
     )
